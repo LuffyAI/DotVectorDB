@@ -1,6 +1,7 @@
+
 /*********************************
-Design note: Relationships should ideally store their associated source_id directly rather than infer it through an entity. An entity may appear in multiple sources, so resolving a relationship’s source through chunk_to_entity_mapping can be ambiguous and LIMIT 1 may select an arbitrary source.
-*/
+ CORE RELATIONSHIP TABLES
+*********************************/
 
 /*********************************
 ---->  Relationship <----
@@ -9,11 +10,14 @@ Purpose: This file contains the relationship schema for the database.
 - src_entity_id: This is the source entity ID for the relationship. It is a foreign key that references the entity_id in the entity table. (e.g, for A->B, the src_entity_id is A)
 - dst_entity_id: This is the destination entity ID for the relationship. It is a foreign key that references the entity_id in the entity table. (e.g, for A->B, the dst_entity_id is B)
 - relation_description: This is a text description of the relationship between the source and destination entities.
-- tags: This is a deprecrated field.
+- keywords: This is a JSON array of keywords that describe the relationship between the source and destination entities.
+- supporting_lines: This is a JSON array of supporting lines that provide evidence for the relationship between the source and destination entities.
+- last_version_update: This is an integer that represents the last version update of the relationship. It is used to track changes to the relationship over time.
 - embedding_model_id: This is the ID of the embedding model used to generate embeddings for the relationship. It is a foreign key that references the id in the embedding_model table.
 - is_embedded: This is a boolean flag that indicates whether the relationship has been embedded or not.
-- is_deduplicated: This is a boolean flag that indicates whether the relationship has been deduplicated or not. THis is deprecated and will be removed in the future.
+- is_summarized: This is a boolean flag that indicates whether the relationship has been summarized or not.
 - tokens: This is the number of tokens used to generate the relationship.
+- extra: This is a JSON object that can be used to store any additional information about the relationship.
 *********************************/
 CREATE TABLE IF NOT EXISTS relationship (
     relation_id INTEGER NOT NULL,
@@ -27,6 +31,7 @@ CREATE TABLE IF NOT EXISTS relationship (
     is_embedded BOOLEAN DEFAULT FALSE,
     is_summarized BOOLEAN DEFAULT TRUE,
     tokens INT NOT NULL,
+    extra JSON DEFAULT '{}',
     PRIMARY KEY (relation_id),
     FOREIGN KEY (src_entity_id)
         REFERENCES entity(entity_id)
@@ -39,6 +44,12 @@ CREATE TABLE IF NOT EXISTS relationship (
         ON DELETE CASCADE
 );
 
+/*********************************
+----> New and Updated Relationships <----
+Purpose: Tracks relationships that are new or have been updated.
+ - relation_id: This is the ID of the relationship.
+ - is_new: This is a boolean flag that indicates whether the relationship is new.
+*********************************/
 CREATE TABLE IF NOT EXISTS new_and_updated_relationship (
     relation_id INTEGER NOT NULL PRIMARY KEY,
     is_new BOOLEAN NOT NULL CHECK (is_new IN (0, 1)),
@@ -47,11 +58,56 @@ CREATE TABLE IF NOT EXISTS new_and_updated_relationship (
         ON DELETE CASCADE
 );
 
--- Deleted IDs must survive removal of their original rows.
+/*********************************
+----> Deleted Relationships <----
+Purpose: Tracks relationships that have been deleted.
+ - relation_id: This is the ID of the relationship.
+*********************************/
 CREATE TABLE IF NOT EXISTS deleted_relationship (
     relation_id INTEGER NOT NULL PRIMARY KEY
 );
 
+/*********************************
+----> Chunk to relationship mapping <----
+Purpose: Associates each relationship with the chunks where it was found.
+ - chunk_id: This is the ID of the chunk where the relationship was found. It is a foreign key that references the chunk_id in the chunk table.
+ - relation_id: This is the ID of the relationship that was found in the chunk. It is a foreign key that references the relation_id in the relationship table.
+*********************************/
+CREATE TABLE IF NOT EXISTS chunk_to_relationship_mapping (
+    chunk_id INTEGER NOT NULL,
+    relation_id INTEGER NOT NULL,
+    PRIMARY KEY (chunk_id, relation_id),
+    FOREIGN KEY (chunk_id)
+        REFERENCES chunk(chunk_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (relation_id)
+        REFERENCES relationship(relation_id)
+        ON DELETE CASCADE
+);
+
+/*********************************
+----> Sentence to relationship mapping <----
+Purpose: Associates each relationship with the supporting sentences where it was found from the corpus.
+ - chunk_id: This is the ID of the chunk where the relationship was found. It is a foreign key that references the chunk_id in the chunk table.
+ - sentence_num: This is the number of the sentence where the relationship was found. It is a foreign key that references the sentence_number in the chunk_to_sentence_mapping table.
+ - relation_id: This is the ID of the relationship that was found in the chunk. It is a foreign key that references the relation_id in the relationship table.
+*********************************/
+CREATE TABLE IF NOT EXISTS sentence_to_relationship_mapping (
+    chunk_id INTEGER NOT NULL,
+    sentence_num INTEGER NOT NULL,
+    relation_id INTEGER NOT NULL,
+    PRIMARY KEY (chunk_id, sentence_num, relation_id),
+    FOREIGN KEY (chunk_id, sentence_num)
+        REFERENCES chunk_to_sentence_mapping(chunk_id, sentence_number)
+        ON DELETE CASCADE,
+    FOREIGN KEY (relation_id)
+        REFERENCES relationship(relation_id)
+        ON DELETE CASCADE
+);
+
+/*********************************
+ RELATIONSHIP TRIGGERS
+*********************************/
 CREATE TRIGGER IF NOT EXISTS track_deleted_relationship
 AFTER DELETE ON relationship
 BEGIN
@@ -82,34 +138,7 @@ BEGIN
     ON CONFLICT(relation_id) DO NOTHING;
 END;
 
-/*********************************
-----> Chunk to relationship mapping <----
-Purpose: Associates each relationship with the chunks where it was found.
-*********************************/
-CREATE TABLE IF NOT EXISTS chunk_to_relationship_mapping (
-    chunk_id INTEGER NOT NULL,
-    relation_id INTEGER NOT NULL,
-    PRIMARY KEY (chunk_id, relation_id),
-    FOREIGN KEY (chunk_id)
-        REFERENCES chunk(chunk_id)
-        ON DELETE CASCADE,
-    FOREIGN KEY (relation_id)
-        REFERENCES relationship(relation_id)
-        ON DELETE CASCADE
-);
 
-CREATE TABLE IF NOT EXISTS sentence_to_relationship_mapping (
-    chunk_id INTEGER NOT NULL,
-    sentence_num INTEGER NOT NULL,
-    relation_id INTEGER NOT NULL,
-    PRIMARY KEY (chunk_id, sentence_num, relation_id),
-    FOREIGN KEY (chunk_id, sentence_num)
-        REFERENCES chunk_to_sentence_mapping(chunk_id, sentence_number)
-        ON DELETE CASCADE,
-    FOREIGN KEY (relation_id)
-        REFERENCES relationship(relation_id)
-        ON DELETE CASCADE
-);
 
 /*********************************
 ----> Entity degree triggers <----

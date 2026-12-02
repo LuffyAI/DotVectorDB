@@ -19,17 +19,29 @@ PRAGMA foreign_keys = ON;
 Purpose: This file contains the schema for the global_config metadata in the database.
 - id: This ensures the SQL table strictly holds a single row and column.
 - current_version_count: After every write operation to the database, this integer is incremented by 1.
-- description_version: This is the version of the database when the global description was last updated. It is used to determine if the global description needs to be updated.
-- description: The global description serves to provide a global paragraph description of the contents the database holds.
-- DIM: This is the dimension of the embedding model used in the database.
-- embedding_model_id: This is the ID of the embedding model used to generate embeddings for the database. It is a foreign key that references the id in the embedding_model table.
-- total_chunk_tokens: Sum of the tokens stored across all chunks.
-- total_entity_tokens: Sum of the tokens stored across all entities.
-- total_relationship_tokens: Sum of the tokens stored across all relationships.
-- average_chunk_tokens: Average number of tokens stored per chunk.
-- avg_entity_tokens: Average number of tokens stored per entity.
-- avg_relationship_tokens: Average number of tokens stored per relationship.
-- avg_degree: Average entity degree in the graph.
+- bitmap_in_progress: This boolean flag indicates whether the bitmap construction is currently in progress.
+- entity_bm25_in_progress: This boolean flag indicates whether the entity BM25 construction is currently in progress.
+- relationship_bm25_in_progress: This boolean flag indicates whether the relationship BM25 construction is currently in progress.
+- bitmap_phase_checkpoints: This JSON object stores the checkpoints for each phase of the bitmap construction process.
+- bitmap_pending_inputs: This JSON object stores the pending inputs for the bitmap construction process.
+- new_entities: This JSON array stores the newly added entities that have not yet been processed for embedding or BM25 construction.
+- updated_entities: This JSON array stores the updated entities that have not yet been processed for embedding or BM25 construction.
+- description_version: This integer represents the version of the description generated for the database. It is incremented whenever a new description is generated.
+- description: This JSON object stores the generated description of the database, which includes information about the entities, relationships, and other relevant metadata.
+- DIM: This integer represents the dimensionality of the embeddings used in the database. It is set when the embedding model is initialized.
+- embedding_model_id: This integer is a foreign key that references the id of the embedding model used for generating embeddings in the database. It is set when the embedding model is initialized.
+- num_chunks: This integer represents the total number of chunks in the database. It is updated automatically by triggers when chunks are added or removed.
+- num_entities: This integer represents the total number of entities in the database.
+- num_relations: This integer represents the total number of relationships in the database.
+- total_chunk_tokens: This integer represents the total number of tokens in all chunks in the database. It is updated automatically by triggers when chunks are added or removed.
+- total_entity_tokens: This integer represents the total number of tokens in all entities in the database. It is updated automatically by triggers when entities are added or removed.
+- total_relationship_tokens: This integer represents the total number of tokens in all relationships in the database. It is updated automatically by triggers when relationships are added or removed.  
+- average_chunk_tokens: This real number represents the average number of tokens per chunk in the database. It is calculated as total_chunk_tokens / num_chunks.
+- avg_entity_tokens: This real number represents the average number of tokens per entity in the database. It is calculated as total_entity_tokens / num_entities.
+- avg_relationship_tokens: This real number represents the average number of tokens per relationship in the database. It is calculated as total_relationship_tokens / num_relations.
+- avg_degree: This real number represents the average degree of entities in the database. It is calculated as the total number of relationships divided by the total number of entities.
+- max_degree: This integer represents the maximum degree of any entity in the database. It is updated automatically by triggers when relationships are added or removed.
+- min_degree: This integer represents the minimum degree of any entity in the database. It is updated automatically by triggers when relationships are added or removed.
 *********************************/
 CREATE TABLE IF NOT EXISTS global_config (
     id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),

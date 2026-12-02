@@ -4,11 +4,11 @@
 {
     "distutils": {
         "depends": [
-            "/tmp/build-env-f_evs3w3/lib/python3.11/site-packages/numpy/_core/include/numpy/arrayobject.h",
-            "/tmp/build-env-f_evs3w3/lib/python3.11/site-packages/numpy/_core/include/numpy/arrayscalars.h",
-            "/tmp/build-env-f_evs3w3/lib/python3.11/site-packages/numpy/_core/include/numpy/ndarrayobject.h",
-            "/tmp/build-env-f_evs3w3/lib/python3.11/site-packages/numpy/_core/include/numpy/ndarraytypes.h",
-            "/tmp/build-env-f_evs3w3/lib/python3.11/site-packages/numpy/_core/include/numpy/ufuncobject.h"
+            "/tmp/build-env-gs_cxpg5/lib/python3.11/site-packages/numpy/_core/include/numpy/arrayobject.h",
+            "/tmp/build-env-gs_cxpg5/lib/python3.11/site-packages/numpy/_core/include/numpy/arrayscalars.h",
+            "/tmp/build-env-gs_cxpg5/lib/python3.11/site-packages/numpy/_core/include/numpy/ndarrayobject.h",
+            "/tmp/build-env-gs_cxpg5/lib/python3.11/site-packages/numpy/_core/include/numpy/ndarraytypes.h",
+            "/tmp/build-env-gs_cxpg5/lib/python3.11/site-packages/numpy/_core/include/numpy/ufuncobject.h"
         ],
         "extra_compile_args": [
             "-O3",
@@ -18,7 +18,7 @@
             "-fopenmp"
         ],
         "include_dirs": [
-            "/tmp/build-env-f_evs3w3/lib/python3.11/site-packages/numpy/_core/include"
+            "/tmp/build-env-gs_cxpg5/lib/python3.11/site-packages/numpy/_core/include"
         ],
         "language": "c++",
         "name": "dotvectordb.data_structures.bitmap._bitmap_bfs",

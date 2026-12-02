@@ -12,6 +12,26 @@ CREATE TABLE IF NOT EXISTS embedding_model (
     PRIMARY KEY (id)
 );
 
+/*********************************
+To initialize the global_config, we insert a row with default values.
+This single row will be used to store global statistics and configuration for the database.
+- id: This is the unique id for the global configuration. It is set to 1 to ensure there is only one row in this table.
+- current_version_count: This is an integer that represents the current version count of the database. It is initialized to 0.
+- description_version: This is an integer that represents the version of the description schema. It is initialized to 0.
+- description: This is a JSON object that contains the description of the global configuration. It can contain information such as the database's purpose, structure, and any other relevant details. It is initialized to NULL.
+- DIM: This is an integer that represents the dimensionality of the embeddings. It is initialized to NULL.
+- embedding_model_id: This is a foreign key that references the id of the embedding model used for the embeddings. It is initialized to NULL.
+- num_chunks: This is an integer that represents the total number of chunks in the database. It is initialized to 0.
+- num_entities: This is an integer that represents the total number of entities in the database. It is initialized to 0.
+- num_relations: This is an integer that represents the total number of relationships in the database. It is initialized to 0.
+- total_chunk_tokens: This is an integer that represents the total number of tokens in all chunks. It is initialized to 0.
+- total_entity_tokens: This is an integer that represents the total number of tokens in all entities. It is initialized to 0.
+- total_relationship_tokens: This is an integer that represents the total number of tokens in all relationships. It is initialized to 0.
+- average_chunk_tokens: This is a float that represents the average number of tokens in each chunk. It is initialized to 0.0.
+- avg_entity_tokens: This is a float that represents the average number of tokens in each entity. It is initialized to 0.0.
+- avg_relationship_tokens: This is a float that represents the average number of tokens in each relationship. It is initialized to 0.0.
+- avg_degree: This is a float that represents the average degree of entities in the database. It is initialized to 0.0.
+*********************************/
 INSERT OR IGNORE INTO global_config (
     id,
     current_version_count,
@@ -41,12 +61,13 @@ Purpose: This file contains the source schema for the database. A source is a do
 - name: This is the name of the source
 - description: This is a JSON object that contains the description of the source. It can contain information such as the source's origin, content, and any other relevant details.
 - created_at: This is a timestamp that records when the source was created. It is automatically set to the current timestamp when the source is inserted into the database.
+- is_chunked: This is a boolean flag that indicates whether the source has been chunked or not. It is set to FALSE by default and can be updated to TRUE when the source is chunked.
+- is_chunk_number_known: This is a boolean flag that indicates whether the number of chunks for the source is known or not. It is set to FALSE by default and can be updated to TRUE
 - num_chunks: This is an integer that represents the number of chunks associated with the source. It is updated automatically by triggers when chunks are added or removed.
 - num_entities: This is an integer that represents the number of entities associated with the source. It is updated automatically by triggers when entities are added or removed.
 - num_relations: This is an integer that represents the number of relationships associated with the source. It is updated automatically by triggers when relationships are added or removed.
 - raw_corpus_tokens: This is an integer that represents the number of tokens in the raw corpus before we extract entities and relationships from it.
-- entity_construct_tokens: This is an integer that represents the number of tokens used when we use the LLM to extract entities from the raw corpus.
-- entity_deduplication_tokens: This is deprecated and will be removed in the future. It was an integer that represented the number of tokens used when we use the LLM to deduplicate entities.
+- entity_construct_tokens: This is It was an integer that represented the number of tokens used when we use the LLM to deduplicate entities.
 - relation_construct_tokens: This is an integer that represents the number of tokens used when we use the LLM to extract relationships from the raw corpus.
 *********************************/
 CREATE TABLE IF NOT EXISTS source (
@@ -55,7 +76,6 @@ CREATE TABLE IF NOT EXISTS source (
     description JSON,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     is_chunked BOOLEAN DEFAULT FALSE,
-    is_chunk_number_known BOOLEAN DEFAULT FALSE,
     num_of_chunks_found INTEGER DEFAULT 0,
     num_of_chunks_added INTEGER DEFAULT 0,
     num_chunks INT DEFAULT 0,
@@ -63,7 +83,6 @@ CREATE TABLE IF NOT EXISTS source (
     num_relations INT DEFAULT 0,
     raw_corpus_tokens INT DEFAULT 0,
     entity_construct_tokens INT DEFAULT 0,
-    entity_deduplication_tokens INT DEFAULT 0,
     relation_construct_tokens INT DEFAULT 0,
     PRIMARY KEY (id)
 );
@@ -77,6 +96,8 @@ Purpose: This file contains the chunk schema for the database. A chunk represent
 - is_embedded: This is a boolean flag that indicates whether the chunk has been embedded or not.
 - are_entities_extracted: This is a boolean flag that indicates whether entities have been extracted from the chunk or not.
 - are_relations_extracted: This is a boolean flag that indicates whether relationships have been extracted from the chunk or not.
+- tokens: This is an integer that represents the number of tokens in the chunk's content.
+- extra: This is a JSON object that can store any additional information related to the chunk. It is initialized to an empty JSON object by default.
 *********************************/
 CREATE TABLE IF NOT EXISTS chunk (
     chunk_id INTEGER NOT NULL,
@@ -87,15 +108,25 @@ CREATE TABLE IF NOT EXISTS chunk (
     are_entities_extracted BOOLEAN DEFAULT FALSE,
     are_relations_extracted BOOLEAN DEFAULT FALSE,
     tokens INTEGER NOT NULL DEFAULT 0,
+    extra JSON DEFAULT '{}',
     PRIMARY KEY (chunk_id),
     FOREIGN KEY (source_id) REFERENCES source(id) ON DELETE CASCADE,
     FOREIGN KEY (embedding_model_id) REFERENCES embedding_model(id) ON DELETE CASCADE
 );
 
+/*********************************
+----> Chunk to Sentence Mapping <----
+Purpose: This table maps each chunk to its corresponding sentences. Each entry in this table represents a sentence that belongs to a specific chunk. The mapping includes the chunk's unique id, the sentence number within the chunk, and the actual text of the sentence.
+- chunk_id: This is a foreign key that references the chunk_id in the chunk table.
+- sentence_number: This is an integer that represents the number of the sentence within the chunk.
+- sentence_text: This is the actual text of the sentence.
+- extra: This is a JSON object that can store any additional information related to the sentence. It is initialized to an empty JSON object by default.
+*********************************/
 CREATE TABLE IF NOT EXISTS chunk_to_sentence_mapping (
     chunk_id INTEGER NOT NULL,
     sentence_number INTEGER NOT NULL,
     sentence_text TEXT NOT NULL,
+    extra JSON DEFAULT '{}',
     PRIMARY KEY (chunk_id, sentence_number),
     FOREIGN KEY (chunk_id)
         REFERENCES chunk(chunk_id)

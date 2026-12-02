@@ -25,6 +25,7 @@ from dotvectordb.plugins.loaders.TextConverter import DocumentTextExtractor
 from dotvectordb.construction_prompts.entity_prompts import DEFAULT_ENTITY_TYPES, isEntityTypesFormatCorrect
 from dotvectordb.graph.entity_indexer import EntityIndexer
 from dotvectordb.graph.relationship_indexer import RelationshipIndexer
+from dotvectordb.graph.Combined_ER_indexer import CombinedEntityRelationshipIndexer
 from dotvectordb.graph.generate_global_desc import GlobalDescriptionGenerator
 from pathlib import Path
 from tqdm.asyncio import tqdm_asyncio
@@ -33,8 +34,9 @@ import asyncio
 import traceback
 import numpy as np
 class UnstructuredGraphConstructor(DotVectorDB):
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, skip_embeddings=False, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.skip_embeddings = skip_embeddings
         graph_path = Path(self.path).resolve().with_suffix("")
         self.reachability_output_dir = Path(f"{graph_path}__graph.pkl.memory_map")
         self.current_bitmap_path = Path(f"{graph_path}__graph.pkl.memory_map.current.json")
@@ -43,6 +45,14 @@ class UnstructuredGraphConstructor(DotVectorDB):
             previous.get("max_hop", 1)
             if previous.get("path") == str(self.reachability_output_dir) else 1
         )
+    async def get_embedding_dim(self):
+        """Avoid generating a dimension-probe embedding in embedding-free mode."""
+        if not self.skip_embeddings:
+            return await super().get_embedding_dim()
+        self._require_open_connection()
+        async with self.conn.execute("SELECT DIM FROM global_config WHERE id = 1") as cursor:
+            return (await cursor.fetchone())[0]
+
     async def get_unprocessed_metadata(self, table) -> list[dict]:
             """Returns a list of dictionaries containing metadata for all rows in the specified table where the is_embedded flag is 0 (i.e., unprocessed). Each dictionary contains the column names as keys and the corresponding row values as values. This function is useful for identifying which chunks, entities, or relationships still need to be embedded."""
             self._require_open_connection()
@@ -172,7 +182,7 @@ class UnstructuredGraphConstructor(DotVectorDB):
                 input_document_list=None,
                 async_cooldown=60,
                 requests_per_minute=1000,
-                skip_embeddings=False,
+                skip_embeddings=None,
                 skip_bm25=False,
             ):
                 """
@@ -190,6 +200,7 @@ class UnstructuredGraphConstructor(DotVectorDB):
                 embeddings to the database.
                 """ 
                 self._require_open_connection()
+                skip_embeddings = self.skip_embeddings if skip_embeddings is None else skip_embeddings
                 # First, input document can either be None or a list of strings. If neither, we raise a value error.
                 # If the user provided valid documents, we extract all text from them.
                 try:
@@ -241,7 +252,8 @@ class UnstructuredGraphConstructor(DotVectorDB):
                             total_chunks.extend(document_chunks)
                         if self.verbose:
                             print(f"Total chunks created: {len(total_chunks)}")
-                            print(f"Starting to add embeddings for each chunk to the database...")
+                            if not skip_embeddings:
+                                print(f"Starting to add embeddings for each chunk to the database...")
                 except Exception as e:
                     traceback.print_exc()
                     raise RuntimeError(f"Error in the ingest_documents function inside DotVectorDB for chunking and adding chunks: {e}")
@@ -296,9 +308,10 @@ class UnstructuredGraphConstructor(DotVectorDB):
                     await self.create_BM25_index_for_table("chunk")
 
     async def extract_and_embed_entities(self, entity_types=None, async_cooldown=60, requests_per_minute=1000,
-                                         entity_extract_prompt=None, entity_input_example=None, entity_output_example=None) -> None:
+                                         entity_extract_prompt=None, entity_input_example=None, entity_output_example=None, skip_embeddings=None, extraction_mode="separate") -> None:
                 """Extracts, classifies, and embeds entities from the ingested chunks in the database. If entity_types is provided, it will add those entity types to the database before processing."""
                 self._require_open_connection()
+                skip_embeddings = self.skip_embeddings if skip_embeddings is None else skip_embeddings
                 status = await self.is_Database_new_or_old()
                 try:
                     if status == True:
@@ -309,7 +322,8 @@ class UnstructuredGraphConstructor(DotVectorDB):
                     traceback.print_exc()
                     raise RuntimeError(f"Error in the extract_and_embed_entities3 function inside DotVectorDB while adding entity types: {e}")
                 try:
-                    entity_indexer = EntityIndexer(
+                    indexer_class = CombinedEntityRelationshipIndexer if extraction_mode == "both" else EntityIndexer
+                    entity_indexer = indexer_class(
                         conn=self.conn,
                         lock=self.lock,
                         language_model=self.language_model.generate,
@@ -320,12 +334,20 @@ class UnstructuredGraphConstructor(DotVectorDB):
                         entity_extract_prompt=entity_extract_prompt,
                         entity_input_example=entity_input_example,
                         entity_output_example=entity_output_example,
+                        skip_embeddings=skip_embeddings,
                     )
-                    await entity_indexer.extract_entities_from_ingested_chunks(
-                        async_cooldown=async_cooldown,
-                        requests_per_minute=requests_per_minute,
-                        verbose=self.verbose
-                    )
+                    if extraction_mode == "both":
+                        await entity_indexer.extract_entities_and_relationships_from_ingested_chunks(
+                            async_cooldown=async_cooldown,
+                            requests_per_minute=requests_per_minute,
+                            verbose=self.verbose,
+                        )
+                    else:
+                        await entity_indexer.extract_entities_from_ingested_chunks(
+                            async_cooldown=async_cooldown,
+                            requests_per_minute=requests_per_minute,
+                            verbose=self.verbose,
+                        )
                     
                     await entity_indexer.fix_entities(
                         async_cooldown=async_cooldown,
@@ -335,37 +357,39 @@ class UnstructuredGraphConstructor(DotVectorDB):
 
                     new_entities = await self.get_new_entities_before_last_completed_version()          
                     updated_entities = await self.get_entities_that_need_updated_dedupe()
-                    await entity_indexer.embed_entities(
-                        new_entities=new_entities,
-                        updated_entities=updated_entities,
-                        async_cooldown=async_cooldown,
-                        requests_per_minute=requests_per_minute,
-                        verbose=self.verbose
-                    )
-                    # Note: This doesn't actually deduplicate entities at all
-                    # It does something much more sophiscated, which is to find the nodes most similar to each other
-                    # There's no point to potentially destroying the graph by merging nodes.
-                    # So, the thought process is that at retrieval, just treat similar nodes as the same node
-                    # If node a have 3 edges and nnode b has 5, treat it as if node a has 8 edges. It absorbs all edges from b, and b becomes an alias.
-                    # tldr; dont deduplicate, just cluster to keep graph integrity.
-                    entites_to_deduplicate = list(dict.fromkeys(
-                                                entity_id for entity_id, _ in new_entities + updated_entities
-                    ))
-                    await entity_indexer.deduplicate_entities(
-                        entities=entites_to_deduplicate,
-                        async_cooldown=async_cooldown,
-                        requests_per_minute=requests_per_minute,
-                        verbose=self.verbose,
-                    )      
+                    if not skip_embeddings:
+                        await entity_indexer.embed_entities(
+                            new_entities=new_entities,
+                            updated_entities=updated_entities,
+                            async_cooldown=async_cooldown,
+                            requests_per_minute=requests_per_minute,
+                            verbose=self.verbose
+                        )
+                        # Note: This doesn't actually deduplicate entities at all
+                        # It does something much more sophiscated, which is to find the nodes most similar to each other
+                        # There's no point to potentially destroying the graph by merging nodes.
+                        # So, the thought process is that at retrieval, just treat similar nodes as the same node
+                        # If node a have 3 edges and nnode b has 5, treat it as if node a has 8 edges. It absorbs all edges from b, and b becomes an alias.
+                        # tldr; dont deduplicate, just cluster to keep graph integrity.
+                        entites_to_deduplicate = list(dict.fromkeys(
+                                                    entity_id for entity_id, _ in new_entities + updated_entities
+                        ))
+                        await entity_indexer.deduplicate_entities(
+                            entities=entites_to_deduplicate,
+                            async_cooldown=async_cooldown,
+                            requests_per_minute=requests_per_minute,
+                            verbose=self.verbose,
+                        )      
                     return new_entities, updated_entities     
                 except Exception as e:
                     traceback.print_exc()
                     raise RuntimeError(f"Error in the extract_and_embed_entities4 function inside DotVectorDB: {e}")
     async def extract_and_embed_relationships(self, async_cooldown=60, requests_per_minute=1000,
                                              relationship_extract_prompt=None, relationship_input_example=None,
-                                             relationship_output_example=None, relationship_entity_example=None) -> None:
+                                             relationship_output_example=None, relationship_entity_example=None, skip_embeddings=None, extraction_mode="separate") -> None:
                     """Extracts relationships from the ingested chunks in the database and embeds them. This function uses the RelationshipIndexer class to perform the extraction and embedding of relationships."""
                     self._require_open_connection()
+                    skip_embeddings = self.skip_embeddings if skip_embeddings is None else skip_embeddings
                     try:
                         relationship_indexer = RelationshipIndexer(
                             conn=self.conn,
@@ -378,16 +402,18 @@ class UnstructuredGraphConstructor(DotVectorDB):
                             relationship_input_example=relationship_input_example,
                             relationship_output_example=relationship_output_example,
                             relationship_entity_example=relationship_entity_example,
+                            skip_embeddings=skip_embeddings,
                         )
                     except Exception as e:
                         traceback.print_exc()
                         raise RuntimeError(f"Error in the extract_and_embed_relationships function inside DotVectorDB while initializing RelationshipIndexer: {e}")
                     try:
-                        await relationship_indexer.extract_relations_from_chunks(
-                            async_cooldown=async_cooldown,
-                            requests_per_minute=requests_per_minute,
-                            verbose=self.verbose
-                        )
+                        if extraction_mode == "separate":
+                            await relationship_indexer.extract_relations_from_chunks(
+                                async_cooldown=async_cooldown,
+                                requests_per_minute=requests_per_minute,
+                                verbose=self.verbose
+                            )
                         await relationship_indexer.fix_relationships(
                             async_cooldown=async_cooldown,
                             requests_per_minute=requests_per_minute,
@@ -395,12 +421,13 @@ class UnstructuredGraphConstructor(DotVectorDB):
                         )
                         new_relationships = await self.get_new_relationships()
                         updated_relationships = await self.get_updated_relationships()
-                        await relationship_indexer.embed_relationships(
-                            new_relationships=new_relationships,
-                            updated_relationships=updated_relationships,
-                            async_cooldown=async_cooldown,
-                            requests_per_minute=requests_per_minute,
-                            verbose=self.verbose)
+                        if not skip_embeddings:
+                            await relationship_indexer.embed_relationships(
+                                new_relationships=new_relationships,
+                                updated_relationships=updated_relationships,
+                                async_cooldown=async_cooldown,
+                                requests_per_minute=requests_per_minute,
+                                verbose=self.verbose)
                         return new_relationships, updated_relationships
                     except Exception as e:
                         traceback.print_exc()
@@ -633,11 +660,20 @@ class UnstructuredGraphConstructor(DotVectorDB):
     async def construct_GraphRAG(self, input_document_list=None, entity_types=None, debug_mode=False, async_cooldown=60, requests_per_minute=1000, global_desc=True,
                                entity_extract_prompt=None, entity_input_example=None, entity_output_example=None,
                                relationship_extract_prompt=None, relationship_input_example=None,
-                               relationship_output_example=None, relationship_entity_example=None) -> None:
-                    """Constructs a graph-based retrieval-augmented generation (RAG) system from the provided documents. This function orchestrates the entire process, including document ingestion, entity extraction and embedding, relationship extraction and embedding, global description generation, graph construction, and BM25 index creation."""
+                               relationship_output_example=None, relationship_entity_example=None, skip_embeddings=None, skip_bm25=False, skip_reachability_map=False, extraction_mode="separate") -> None:
+                    """Construct GraphRAG; skip_embeddings disables embeddings and entity dedupe.
+
+                    extraction_mode selects separate or combined entity/relationship extraction.
+                    When omitted, skip_embeddings uses the constructor setting.
+                    skip_bm25 disables chunk, entity, and relationship BM25 builds.
+                    skip_reachability_map disables bitmap construction and its resume steps.
+                    """
+                    if extraction_mode not in {"separate", "both"}:
+                        raise ValueError("extraction_mode must be 'separate' or 'both'")
+                    skip_embeddings = self.skip_embeddings if skip_embeddings is None else skip_embeddings
                     self.global_config = await self.get_global_config()
                     self.bitmap_in_progress = self.global_config.get("bitmap_in_progress", False)
-                    if self.bitmap_in_progress:
+                    if self.bitmap_in_progress and not skip_reachability_map:
                         self._graph_construction_print("Resuming unfinished bitmap construction.")
                         await self.construct_reachability_map(
                             **self.global_config["bitmap_pending_inputs"]
@@ -645,26 +681,35 @@ class UnstructuredGraphConstructor(DotVectorDB):
                         
                     for table, flag in (("entity", "entity_bm25_in_progress"),
                                         ("relationship", "relationship_bm25_in_progress")):
-                        if self.global_config.get(flag, False):
+                        if not skip_bm25 and self.global_config.get(flag, False):
                             self._graph_construction_print(f"Resuming unfinished {table} BM25 index.")
                             await self.create_BM25_index_for_table(table)
 
                     # First, we ingest the documents into the database, which includes extracting text, chunking it, and adding embeddings.
                     try:
-                        self._graph_construction_print("STEP ONE: Chunking & Embedding a Given Corpus")
+                        self._graph_construction_print(
+                            "STEP ONE: Chunking a Given Corpus" if skip_embeddings
+                            else "STEP ONE: Chunking & Embedding a Given Corpus"
+                        )
                         await self.ingest_documents(input_document_list=input_document_list,
-                                                    async_cooldown=async_cooldown, requests_per_minute=requests_per_minute)
+                                                    async_cooldown=async_cooldown, requests_per_minute=requests_per_minute,
+                                                    skip_embeddings=skip_embeddings, skip_bm25=skip_bm25)
                     except Exception as e:
                         traceback.print_exc()
                         raise RuntimeError(f"Error in the construct_GraphRAG2 function inside DotVectorDB while ingesting text chunks: {e}")
                     # Second, we extract, classify, and embed entities from the chunks.
                     try:
-                       self._graph_construction_print("STEP TWO: Extracting, Classifying, and Embedding Entities")
+                       self._graph_construction_print(
+                           "STEP TWO: Extracting and Classifying Entities" if skip_embeddings
+                           else "STEP TWO: Extracting, Classifying, and Embedding Entities"
+                       )
                        new_entities, updated_entities = await self.extract_and_embed_entities(
                            entity_types=entity_types, async_cooldown=async_cooldown, requests_per_minute=requests_per_minute,
                            entity_extract_prompt=entity_extract_prompt,
                            entity_input_example=entity_input_example,
                            entity_output_example=entity_output_example,
+                           extraction_mode=extraction_mode,
+                           skip_embeddings=skip_embeddings,
                        )
                     except Exception as e:
                         traceback.print_exc()
@@ -672,13 +717,18 @@ class UnstructuredGraphConstructor(DotVectorDB):
         
                      # Third, we extract relationships from the entities and add them to the database.
                     try:
-                        self._graph_construction_print("STEP THREE: Extracting Relationships from the Ingested/Unprocessed Chunks")
+                        self._graph_construction_print(
+                            "STEP THREE: Processing Extracted Relationships" if extraction_mode == "both"
+                            else "STEP THREE: Extracting Relationships from the Ingested/Unprocessed Chunks"
+                        )
                         new_relationships, updated_relationships = await self.extract_and_embed_relationships(
                             async_cooldown=async_cooldown, requests_per_minute=requests_per_minute,
                             relationship_extract_prompt=relationship_extract_prompt,
                             relationship_input_example=relationship_input_example,
                             relationship_output_example=relationship_output_example,
                             relationship_entity_example=relationship_entity_example,
+                            extraction_mode=extraction_mode,
+                            skip_embeddings=skip_embeddings,
                         )
                     except Exception as e:
                         traceback.print_exc()
@@ -686,7 +736,8 @@ class UnstructuredGraphConstructor(DotVectorDB):
         
                     # Fourth, generate and save a global description for each source document.
                     try:
-                        self._graph_construction_print("STEP FOUR: Generating a Global Description for the entity-relationship graph")
+                        if global_desc:
+                            self._graph_construction_print("STEP FOUR: Generating a Global Description for the entity-relationship graph")
                         await self.generate_global_descriptions(debug_mode=debug_mode, global_desc=global_desc)
                         pending_inputs = {
                             "new_entities": new_entities,
@@ -705,39 +756,46 @@ class UnstructuredGraphConstructor(DotVectorDB):
                             ],
                         }
                         await self.conn.execute(
-                            "UPDATE global_config SET bitmap_in_progress = TRUE, "
-                            "entity_bm25_in_progress = TRUE, relationship_bm25_in_progress = TRUE, "
-                            "bitmap_phase_checkpoints = '{}', bitmap_pending_inputs = ? WHERE id = 1",
-                            (json.dumps(pending_inputs),),
+                            "UPDATE global_config SET bitmap_in_progress = CASE WHEN ? THEN bitmap_in_progress ELSE TRUE END, "
+                            "entity_bm25_in_progress = CASE WHEN ? THEN entity_bm25_in_progress ELSE TRUE END, "
+                            "relationship_bm25_in_progress = CASE WHEN ? THEN relationship_bm25_in_progress ELSE TRUE END, "
+                            "bitmap_phase_checkpoints = CASE WHEN ? THEN bitmap_phase_checkpoints ELSE '{}' END, "
+                            "bitmap_pending_inputs = CASE WHEN ? THEN bitmap_pending_inputs ELSE ? END WHERE id = 1",
+                            (skip_reachability_map, skip_bm25, skip_bm25,
+                             skip_reachability_map, skip_reachability_map, json.dumps(pending_inputs)),
                         )
                         await self.conn.commit()
-                        self.global_config["bitmap_in_progress"] = True
-                        self.global_config["entity_bm25_in_progress"] = True
-                        self.global_config["relationship_bm25_in_progress"] = True
-                        self.global_config["bitmap_phase_checkpoints"] = {}
-                        self.global_config["bitmap_pending_inputs"] = pending_inputs
+                        if not skip_reachability_map:
+                            self.global_config["bitmap_in_progress"] = True
+                        if not skip_bm25:
+                            self.global_config["entity_bm25_in_progress"] = True
+                            self.global_config["relationship_bm25_in_progress"] = True
+                        if not skip_reachability_map:
+                            self.global_config["bitmap_phase_checkpoints"] = {}
+                            self.global_config["bitmap_pending_inputs"] = pending_inputs
                     except Exception as e:
                                 traceback.print_exc()
                                 raise RuntimeError(f"Error in the construct_GraphRAG function inside DotVectorDB while generating global descriptions: {e}")
                     
-                    # Fifth, we need to generate the graph representation of the database.
-                    try:
-                        pass
-                        self._graph_construction_print("STEP FIVE: Creating the reachability map of the Database")
-                        await self.construct_reachability_map(
-                            new_entities=new_entities,
-                            new_relationships=new_relationships,
-                            updated_entities=updated_entities,
-                            updated_relationships=updated_relationships,
-                        )
-                    except Exception as e:
-                        traceback.print_exc()
-                        raise RuntimeError(f"Error in the construct_GraphRAG2 function inside DotVectorDB while clustering entities: {e}")
-                    # Lastly, we construct the BM25 index
-                    try:
-                       self._graph_construction_print("STEP SIX: Creating the BM25 Index")
-                       await self.create_BM25_index_for_table("entity")
-                       await self.create_BM25_index_for_table("relationship")  
-                    except Exception as e:
-                        traceback.print_exc()
-                        raise RuntimeError(f"Error in the construct_GraphRAG2 function inside DotVectorDB while creating the BM25 index: {e}")
+                    if not skip_reachability_map:
+                        # Fifth, we need to generate the graph representation of the database.
+                        try:
+                            self._graph_construction_print("STEP FIVE: Creating the reachability map of the Database")
+                            await self.construct_reachability_map(
+                                new_entities=new_entities,
+                                new_relationships=new_relationships,
+                                updated_entities=updated_entities,
+                                updated_relationships=updated_relationships,
+                            )
+                        except Exception as e:
+                            traceback.print_exc()
+                            raise RuntimeError(f"Error in the construct_GraphRAG2 function inside DotVectorDB while clustering entities: {e}")
+                    if not skip_bm25:
+                        # Lastly, we construct the BM25 index
+                        try:
+                           self._graph_construction_print("STEP SIX: Creating the BM25 Index")
+                           await self.create_BM25_index_for_table("entity")
+                           await self.create_BM25_index_for_table("relationship")  
+                        except Exception as e:
+                            traceback.print_exc()
+                            raise RuntimeError(f"Error in the construct_GraphRAG2 function inside DotVectorDB while creating the BM25 index: {e}")

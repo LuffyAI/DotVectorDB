@@ -12,6 +12,8 @@ from dotvectordb.construction_prompts.entity_prompts import (
     OUTPUT_EXAMPLE,
     prepare_entity_enrichment_prompt_sections,
 )
+from .indexer_helpers import save_input_and_output_tokens_for_llm, log_failure, ExtractedEntity
+
 class EntityIndexer:
     def __init__(
         self,
@@ -28,7 +30,9 @@ class EntityIndexer:
         entity_extract_prompt=None,
         entity_input_example=None,
         entity_output_example=None,
+        skip_embeddings=False,
     ):
+        self.skip_embeddings = skip_embeddings
         self.conn = conn
         self.lock = lock
         self.language_model = language_model
@@ -61,46 +65,7 @@ class EntityIndexer:
             if summary_language is not None
             else os.getenv("DEFAULT_SUMMARY_LANGUAGE", "English")
         )
-    ############################################################
-    #   Token Economics Tracking                               #
-    ############################################################
-    async def save_input_and_output_tokens_for_llm(self, total_tokens):
-        await self.conn.execute(
-            """
-            INSERT INTO llm_token_usage (stage, total_tokens)
-            VALUES (?, ?)
-            """,
-            ("entity", total_tokens),
-        )
-    async def log_failure(
-        self,
-        phase,
-        item_type,
-        item_id,
-        error,
-        lock_held=False,
-    ):
-        """Persist a processing failure without masking the original error."""
-        async def insert_failure():
-            await self.conn.execute(
-                """
-                INSERT INTO failure_log (
-                    phase, item_type, item_id, error_message
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (phase, item_type, str(item_id), str(error)),
-            )
-            await self.conn.commit()
-
-        try:
-            if lock_held:
-                await insert_failure()
-            else:
-                async with self.lock:
-                    await insert_failure()
-        except Exception as logging_error:
-            traceback.print_exc()
-            print(f"Unable to save failure log: {logging_error}")
+   
     ############################################################
     #   Fetch Entity-Related Data For Entity Indexing          #
     ############################################################
@@ -109,8 +74,9 @@ class EntityIndexer:
             """
             SELECT content
             FROM chunk
-            WHERE is_embedded = 1 AND are_entities_extracted = 0
-            """
+            WHERE (is_embedded = 1 OR ?) AND are_entities_extracted = 0
+            """,
+            (self.skip_embeddings,),
         )
         chunks = await cursor.fetchall()
         await cursor.close()
@@ -279,19 +245,13 @@ class EntityIndexer:
             formatted_entity["alias"] = entity["alias"]
 
         return formatted_entity
+    
+    
 
     ##########################################################################
     #       Entity Extraction & Ingestion Operations for Indexing            #
     ##########################################################################
-    async def extract_entity(
-        self,
-        entity_groups_prompt,
-        number_to_group_map,
-        chunk,
-    ):
-        if not self.conn:
-            raise RuntimeError("Database not opened")
-
+    async def prepare_for_entity_extraction(self, chunk, entity_groups_prompt):
         try:
             chunk_hash = self.hash_func(chunk)
             embedding_model_hash = self.hash_func(
@@ -304,166 +264,224 @@ class EntityIndexer:
                 input_example=self.entity_input_example,
                 output_example=self.entity_output_example,
                 language=self.summary_language,
-            )
+                    )
+            return prompt, chunk_hash, embedding_model_hash_str
         except Exception as error:
-            await self.log_failure(
-                "entity",
-                "chunk",
-                locals().get("chunk_hash", "unknown"),
-                error,
+            await log_failure(
+                conn=self.conn,
+                lock=self.lock,
+                phase="entity",
+                item_type="chunk",
+                item_id=locals().get("chunk_hash", "unknown"),
+                error=error,
             )
             traceback.print_exc()
             raise RuntimeError(
                 f"Error preparing entity recognition prompt: {error}"
             )
 
-        try:
-            response = await self.language_model(
-                prompt,
-                structuredInput=ExtractedEntitiesResponse,
-            )
-        except Exception as error:
-            await self.log_failure(
-                "entity",
-                "chunk",
-                chunk_hash,
-                error,
-            )
-            traceback.print_exc()
-            print(f"Error extracting entities: {error}")
-            return 0
-
-        async with self.lock:
+    async def get_llm_entity_extraction(self, prompt, chunk_hash):
             try:
-                new_entities_added = 0
-                seen_entity_ids = set()
+                response = await self.language_model(
+                    prompt,
+                    structuredInput=ExtractedEntitiesResponse,
+                )
+                return response
+            except Exception as error:
+                await log_failure(
+                            conn=self.conn,
+                            lock=self.lock,
+                            phase="entity",
+                            item_type="chunk",
+                            item_id=chunk_hash,
+                            error=error,
+                        )
+                traceback.print_exc()
+                print(f"Error extracting entities: {error}")
+                return 0
 
-                for entity in response[0]["entities"]:
-                    entity_name = entity["entity_name"].strip().lower()
-                    entity_id = self.hash_func(entity_name)
+    async def validate_llm_entity_extraction_output(self, response, chunk_hash, number_to_group_map, embedding_model_hash_str):
+        try:
+            new_entities_added = 0
+            seen_entity_ids = set()
+            validated_entities = []
 
-                    if entity_id in seen_entity_ids:
-                        continue
-                    seen_entity_ids.add(entity_id)
+            for entity in response[0]["entities"]:
+                entity_name = entity["entity_name"].strip().lower()
+                entity_id = self.hash_func(entity_name)
 
-                    entity_description = entity["entity_description"]
-                    entity_groups = sorted(
-                        {
-                            number_to_group_map.get(group, group)
-                            for group in entity["entity_groups"]
-                        }
+                if entity_id in seen_entity_ids:
+                    continue
+                seen_entity_ids.add(entity_id)
+
+                entity_description = entity["entity_description"]
+                entity_groups = sorted(
+                    {
+                        number_to_group_map.get(group, group)
+                        for group in entity["entity_groups"]
+                    }
+                )
+                entity_str = json.dumps(entity, indent=2)
+                tokens = len(
+                    self.embedding_model.tokenize(entity_str)
+                )
+                is_summarized = (
+                    len(
+                        self.embedding_model.tokenize(
+                            entity_description
+                        )
                     )
-                    entity_str = json.dumps(entity, indent=2)
-                    tokens = len(
-                        self.embedding_model.tokenize(entity_str)
+                    <= self.max_entity_relation_description_token_size
+                )
+                extracted_entity = ExtractedEntity(entity_id=entity_id,
+                                                    entity_name=entity_name,
+                                                    description=entity_description,
+                                                    entity_groups=entity_groups,
+                                                    tokens=tokens,
+                                                    embedding_model=embedding_model_hash_str,
+                                                    is_summarized=is_summarized)
+                validated_entities.append(extracted_entity)
+            return validated_entities, new_entities_added
+        except Exception as e:
+                    await log_failure(
+                            conn=self.conn,
+                            lock=self.lock,
+                            phase="entity",
+                            item_type="chunk",
+                            item_id=chunk_hash,
+                            error=e,
+                        )
+                    print(f"Error extracting entities: {e}")
+                    return None, 0
+
+    async def add_entity_to_database(self, entity, chunk_hash, new_entities_added):
+            dupe_cursor = await self.conn.execute(
+                """
+                SELECT entity_description, tokens
+                FROM entity
+                WHERE entity_id = ?
+                """,
+                (entity.entity_id,),
+            )
+            existing_entity = await dupe_cursor.fetchone()
+            await dupe_cursor.close()
+
+            if not existing_entity:
+                await self.conn.execute(
+                    """
+                    INSERT INTO entity (
+                        entity_id,
+                        entity_name,
+                        entity_description,
+                        embedding_model_id,
+                        tokens,
+                        is_summarized
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entity.entity_id,
+                        entity.entity_name,
+                        entity.entity_description,
+                        entity.embedding_model,
+                        entity.tokens,
+                        entity.is_summarized,
+                    ),
+                )
+                new_entities_added += 1
+            else:
+                old_description = existing_entity[0]
+                old_tokens = existing_entity[1]
+
+                old_description_hash = self.hash_func(
+                    old_description
+                )
+                new_description_hash = self.hash_func(
+                    entity.entity_description
+                )
+
+                if (
+                    old_description_hash
+                    != new_description_hash
+                ):
+                    combined_description = (
+                        f"{old_description}<SEP>"
+                        f"{entity.entity_description}"
                     )
                     is_summarized = (
                         len(
                             self.embedding_model.tokenize(
-                                entity_description
+                                combined_description
                             )
                         )
                         <= self.max_entity_relation_description_token_size
                     )
 
-                    dupe_cursor = await self.conn.execute(
-                        """
-                        SELECT entity_description, tokens
-                        FROM entity
-                        WHERE entity_id = ?
-                        """,
-                        (entity_id,),
-                    )
-                    existing_entity = await dupe_cursor.fetchone()
-                    await dupe_cursor.close()
-
-                    if not existing_entity:
-                        await self.conn.execute(
-                            """
-                            INSERT INTO entity (
-                                entity_id,
-                                entity_name,
-                                entity_description,
-                                embedding_model_id,
-                                tokens,
-                                is_summarized
-                            ) VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                entity_id,
-                                entity_name,
-                                entity_description,
-                                embedding_model_hash_str,
-                                tokens,
-                                is_summarized,
-                            ),
-                        )
-                        new_entities_added += 1
-                    else:
-                        old_description = existing_entity[0]
-                        old_tokens = existing_entity[1]
-
-                        old_description_hash = self.hash_func(
-                            old_description
-                        )
-                        new_description_hash = self.hash_func(
-                            entity_description
-                        )
-
-                        if (
-                            old_description_hash
-                            != new_description_hash
-                        ):
-                            combined_description = (
-                                f"{old_description}<SEP>"
-                                f"{entity_description}"
-                            )
-                            is_summarized = (
-                                len(
-                                    self.embedding_model.tokenize(
-                                        combined_description
-                                    )
-                                )
-                                <= self.max_entity_relation_description_token_size
-                            )
-
-                            await self.conn.execute(
-                                """
-                                UPDATE entity
-                                SET entity_description = ?,
-                                    tokens = ?,
-                                    is_summarized = ?,
-                                    is_embedded = FALSE
-                                WHERE entity_id = ?
-                                """,
-                                (
-                                    combined_description,
-                                    old_tokens + tokens,
-                                    is_summarized,
-                                    entity_id,
-                                ),
-                            )
-
-                    for group in entity_groups:
-                        await self.conn.execute(
-                            """
-                            INSERT OR IGNORE INTO
-                                entity_to_entity_type_mapping
-                                (entity_id, entity_type)
-                            VALUES (?, ?)
-                            """,
-                            (entity_id, group),
-                        )
-
                     await self.conn.execute(
                         """
-                        INSERT OR IGNORE INTO
-                            chunk_to_entity_mapping
-                            (chunk_id, entity_id)
-                        VALUES (?, ?)
+                        UPDATE entity
+                        SET entity_description = ?,
+                            tokens = ?,
+                            is_summarized = ?,
+                            is_embedded = FALSE
+                        WHERE entity_id = ?
                         """,
-                        (chunk_hash, entity_id),
+                        (
+                            combined_description,
+                            old_tokens + entity.tokens,
+                            is_summarized,
+                            entity.entity_id,
+                        ),
                     )
+
+            for group in entity.entity_groups:
+                await self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO
+                        entity_to_entity_type_mapping
+                        (entity_id, entity_type)
+                    VALUES (?, ?)
+                    """,
+                    (entity.entity_id, group),
+                )
+
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO
+                    chunk_to_entity_mapping
+                    (chunk_id, entity_id)
+                VALUES (?, ?)
+                """,
+                (chunk_hash, entity.entity_id),
+            )
+            return new_entities_added
+        
+        
+
+        
+    async def extract_entity(
+        self,
+        entity_groups_prompt,
+        number_to_group_map,
+        chunk,
+    ):
+        if not self.conn:
+            raise RuntimeError("Database not opened")
+
+        prompt, chunk_hash, embedding_model_hash_str = await self.prepare_for_entity_extraction(chunk, entity_groups_prompt)
+        response = await self.get_llm_entity_extraction(prompt, chunk_hash)
+        if response == 0:
+            return 0
+        validated_entities, new_entities_added = await self.validate_llm_entity_extraction_output(response=response,
+                                                                                                  chunk_hash=chunk_hash,
+                                                                                                  number_to_group_map=number_to_group_map,
+                                                                                                  embedding_model_hash_str=embedding_model_hash_str)
+        if validated_entities is None:
+            return 0   
+            
+        async with self.lock:
+            try:
+                for entity in validated_entities:
+                   new_entities_added = await self.add_entity_to_database(entity, chunk_hash, new_entities_added)
 
                 await self.conn.execute(
                     """
@@ -473,20 +491,22 @@ class EntityIndexer:
                     """,
                     (chunk_hash,),
                 )
-                await self.save_input_and_output_tokens_for_llm(
-                    response[1]
+                await save_input_and_output_tokens_for_llm(
+                    self.conn, response[1], "entity"
                 )
                 await self.conn.commit()
                 return new_entities_added
             except Exception as error:
                 await self.conn.rollback()
-                await self.log_failure(
-                    "entity",
-                    "chunk",
-                    chunk_hash,
-                    error,
-                    lock_held=True,
-                )
+                await log_failure(
+                          conn=self.conn,
+                          lock=self.lock,
+                          phase="entity",
+                          item_type="chunk",
+                          item_id=chunk_hash,
+                          error=error,
+                          lock_held=True,
+                      )
                 traceback.print_exc()
                 print(
                     "Error saving extracted entities to database: "
@@ -638,16 +658,18 @@ class EntityIndexer:
                         """,
                         (new_description, entity["entity_id"]),
                     )
-                    await self.save_input_and_output_tokens_for_llm(response[1])
+                    await save_input_and_output_tokens_for_llm(self.conn, response[1], "entity")
                     await self.conn.commit()
                 return None
             except Exception as error:
-                await self.log_failure(
-                    "desc",
-                    "entity",
-                    entity.get("entity_id", "unknown"),
-                    error,
-                )
+                await log_failure(
+                          conn=self.conn,
+                          lock=self.lock,
+                          phase="desc",
+                          item_type="entity",
+                          item_id=entity.get("entity_id", "unknown"),
+                          error=error,
+                      )
                 if verbose:
                     print(
                         f"Summarization failed for entity "
@@ -689,7 +711,14 @@ class EntityIndexer:
                 await self.get_and_save_top_k_similar_entities(entity_id, k=40)
                 return None
             except Exception as error:
-                await self.log_failure("entity", "entity", entity_id, error)
+                await log_failure(
+                          conn=self.conn,
+                          lock=self.lock,
+                          phase="entity",
+                          item_type="entity",
+                          item_id=entity_id,
+                          error=error,
+                      )
                 if verbose:
                     print(f"Weight lookup failed for entity {entity_id}, retrying next batch: {error}")
                 traceback.print_exc()
@@ -749,12 +778,14 @@ class EntityIndexer:
                 )
                 return None
             except Exception as error:
-                await self.log_failure(
-                    "entity",
-                    "entity",
-                    entity.get("entity_id", "unknown"),
-                    error,
-                )
+                await log_failure(
+                          conn=self.conn,
+                          lock=self.lock,
+                          phase="entity",
+                          item_type="entity",
+                          item_id=entity.get("entity_id", "unknown"),
+                          error=error,
+                      )
                 if verbose:
                     print(f"Embedding failed, retrying next batch: {error}")
                 traceback.print_exc()
@@ -1006,7 +1037,7 @@ class EntityIndexer:
                         )
 
                     for llm_tokens in llm_token_totals:
-                        await self.save_input_and_output_tokens_for_llm(llm_tokens)
+                        await save_input_and_output_tokens_for_llm(self.conn, llm_tokens, "entity")
                     await self.conn.execute(
                         """
                         UPDATE chunk
@@ -1172,11 +1203,13 @@ class EntityIndexer:
 
                 for chunk, result in zip(batch, results):
                     if isinstance(result, Exception):
-                        await self.log_failure(
-                            "entity",
-                            "chunk",
-                            self.hash_func(chunk[0]),
-                            result,
+                        await log_failure(
+                            conn=self.conn,
+                            lock=self.lock,
+                            phase="entity",
+                            item_type="chunk",
+                            item_id=self.hash_func(chunk[0]),
+                            error=result,
                         )
 
                 for result in results:

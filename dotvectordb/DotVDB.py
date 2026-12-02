@@ -335,6 +335,42 @@ class DotVectorDB:
         row = await cursor.fetchone()
         await cursor.close()
         return self._transform_SQL_row_to_dict(row, cursor)
+    async def batch_get_entity_metadata(self, entity_ids, batch_size=10_000) -> list[dict]:
+        """Return metadata for supplied entity IDs; omit IDs not found."""
+        self._require_open_connection()
+        self._require_size_positive(batch_size, "batch_size")
+        entity_ids = list(dict.fromkeys(entity_ids))
+        metadata = []
+        for start in range(0, len(entity_ids), batch_size):
+            batch = entity_ids[start:start + batch_size]
+            placeholders = ", ".join("?" for _ in batch)
+            async with self.conn.execute(
+                f"SELECT * FROM entity WHERE entity_id IN ({placeholders})",
+                batch,
+            ) as cursor:
+                rows = await cursor.fetchall()
+                columns = [column[0] for column in cursor.description]
+            metadata.extend(dict(zip(columns, row)) for row in rows)
+        return metadata
+
+    async def batch_get_relationship_metadata(self, relationship_ids, batch_size=10_000) -> list[dict]:
+        """Return metadata for supplied relationship IDs; omit IDs not found."""
+        self._require_open_connection()
+        self._require_size_positive(batch_size, "batch_size")
+        relationship_ids = list(dict.fromkeys(relationship_ids))
+        metadata = []
+        for start in range(0, len(relationship_ids), batch_size):
+            batch = relationship_ids[start:start + batch_size]
+            placeholders = ", ".join("?" for _ in batch)
+            async with self.conn.execute(
+                f"SELECT * FROM relationship WHERE relation_id IN ({placeholders})",
+                batch,
+            ) as cursor:
+                rows = await cursor.fetchall()
+                columns = [column[0] for column in cursor.description]
+            metadata.extend(dict(zip(columns, row)) for row in rows)
+        return metadata
+
     async def get_relationship_types(self, relationship_id) -> dict:
         """Return a relationship's endpoint IDs and their entity types."""
         self._require_open_connection()
@@ -650,6 +686,21 @@ class DotVectorDB:
             except Exception as e:
                 traceback.print_exc()
                 raise RuntimeError(f"Error in the get_global_config function inside DotVectorDB: {e}")
+    async def get_chunks_associated_with_source_id(self, source_id):
+        """Return all chunks associated with the supplied source ID."""
+        self._require_open_connection()
+        try:
+            async with self.conn.execute(
+                "SELECT * FROM chunk WHERE source_id = ?",
+                (source_id,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                column_names = [column[0] for column in cursor.description]
+            return [dict(zip(column_names, row)) for row in rows]
+        except Exception as e:
+            traceback.print_exc()
+            raise RuntimeError(f"Error in get_chunks_associated_with_source_id: {e}") from e
+
     async def get_chunks_associated_with_entity_id(self, entity_id):
         """Given an entity_id, this function retrieves all associated chunks from the database."""
         self._require_open_connection()
@@ -769,6 +820,49 @@ class DotVectorDB:
                 "Error in the get_chunks_associated_with_entity_ids "
                 f"function inside DotVectorDB: {e}"
             ) from e
+    async def get_supporting_relationship_lines_from_chunk_given_rel_id_and_chunk(self, relation_id, chunk_id):
+        """Return numbered supporting sentences for one relationship and chunk."""
+        results = await self.batch_get_supporting_relationship_lines_from_chunk_given_rel_id_and_chunk(
+            [(relation_id, chunk_id)]
+        )
+        return results[(relation_id, chunk_id)]
+
+    async def batch_get_supporting_relationship_lines_from_chunk_given_rel_id_and_chunk(
+        self, relationship_chunk_pairs, batch_size=10_000
+    ):
+        """Return {(relation_id, chunk_id): numbered supporting sentences} for supplied pairs."""
+        self._require_open_connection()
+        self._require_size_positive(batch_size, "batch_size")
+        pairs = list(dict.fromkeys(tuple(pair) for pair in relationship_chunk_pairs))
+        results = {pair: [] for pair in pairs}
+        for start in range(0, len(pairs), batch_size):
+            batch = pairs[start:start + batch_size]
+            placeholders = ", ".join("(?, ?)" for _ in batch)
+            async with self.conn.execute(
+                f"""
+                WITH requested(relation_id, chunk_id) AS (VALUES {placeholders})
+                SELECT requested.relation_id, requested.chunk_id,
+                       sentence.sentence_number, sentence.sentence_text
+                FROM requested
+                JOIN relationship ON relationship.relation_id = requested.relation_id
+                JOIN json_each(relationship.supporting_lines) AS chunks
+                    ON chunks.key = CAST(requested.chunk_id AS TEXT)
+                JOIN json_each(chunks.value) AS lines
+                JOIN chunk_to_sentence_mapping AS sentence
+                    ON sentence.chunk_id = requested.chunk_id
+                   AND sentence.sentence_number = CAST(SUBSTR(lines.value, 2) AS INTEGER)
+                ORDER BY requested.relation_id, requested.chunk_id, sentence.sentence_number
+                """,
+                [value for pair in batch for value in pair],
+            ) as cursor:
+                rows = await cursor.fetchall()
+            for relation_id, chunk_id, sentence_number, sentence_text in rows:
+                results[(relation_id, chunk_id)].append({
+                    "sentence_number": sentence_number,
+                    "sentence_text": sentence_text,
+                })
+        return results
+
     async def get_chunks_associated_with_relationship_ids(
         self,
         relationship_ids,

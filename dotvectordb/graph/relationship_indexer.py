@@ -16,6 +16,7 @@ import asyncio
 import numpy as np
 from model2vec import StaticModel
 from tqdm.asyncio import tqdm_asyncio
+from .indexer_helpers import save_input_and_output_tokens_for_llm, log_failure, ExtractedRelationship
 
 class RelationshipIndexer:
     def __init__(
@@ -36,7 +37,9 @@ class RelationshipIndexer:
         relationship_input_example=None,
         relationship_output_example=None,
         relationship_entity_example=None,
+        skip_embeddings=False,
     ):
+        self.skip_embeddings = skip_embeddings
         self.conn = conn
         self.lock = lock
         self.language_model = language_model
@@ -85,36 +88,6 @@ class RelationshipIndexer:
             else os.getenv("DEFAULT_SUMMARY_LANGUAGE", "English")
         )
         self.small_llm = StaticModel.from_pretrained("minishlab/potion-base-32M")
-
-    async def log_failure(
-        self,
-        phase,
-        item_type,
-        item_id,
-        error,
-        lock_held=False,
-    ):
-        """Persist a processing failure without masking the original error."""
-        async def insert_failure():
-            await self.conn.execute(
-                """
-                INSERT INTO failure_log (
-                    phase, item_type, item_id, error_message
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (phase, item_type, str(item_id), str(error)),
-            )
-            await self.conn.commit()
-
-        try:
-            if lock_held:
-                await insert_failure()
-            else:
-                async with self.lock:
-                    await insert_failure()
-        except Exception as logging_error:
-            traceback.print_exc()
-            print(f"Unable to save failure log: {logging_error}")
 
     async def remove_extra_keywords_from_relationship(
         self,
@@ -212,17 +185,6 @@ class RelationshipIndexer:
             keywords_with_token_counts.pop(longest_index)
 
         return [keyword for keyword, _ in keywords_with_token_counts]
-    ############################################################
-    #   Token Economics Tracking                               # 
-    ############################################################
-    async def save_input_and_output_tokens_for_llm(self, total_tokens):
-                await self.conn.execute(
-                    """
-                    INSERT INTO llm_token_usage (stage, total_tokens)
-                    VALUES (?, ?)
-                    """,
-                    ("relation", total_tokens)
-                )
     #################################################################
     #   Fetch Relationship-Related Data For Relationship Indexing   # 
     #################################################################
@@ -230,7 +192,8 @@ class RelationshipIndexer:
         """Gets entity types from the database and returns them as a dictionary"""
         async with self.lock:
             cursor = await self.conn.execute(
-            """SELECT content FROM chunk WHERE is_embedded = 1 AND are_entities_extracted = 1 AND are_relations_extracted = 0"""
+            """SELECT content FROM chunk WHERE (is_embedded = 1 OR ?) AND are_entities_extracted = 1 AND are_relations_extracted = 0""",
+            (self.skip_embeddings,),
         )
         chunks = await cursor.fetchall()
         await cursor.close()
@@ -332,37 +295,32 @@ class RelationshipIndexer:
     ##########################################################################
     #       Relationship Extraction & Ingestion Operations for Indexing      # 
     ##########################################################################
-    async def extract_relation(self, chunk, cooldown=30):
-        if not self.conn:
-            raise RuntimeError("Database not opened")
-        
-        # We fill the relationship recognition prompt with the entity mapping and the chunk of text we want to analyze.
-        chunk_hash = self.hash_func(chunk)
-        entity_ids = await self.get_entities_connected_to_chunk(chunk_hash)
-        number_to_entity_id_map, number_to_entity_name_map = await self.prepare_local_entity_mapping_for_chunk(entity_ids)
-        transformed_chunk, sentence_range = await self.get_sentence_highlighted_version_of_chunk(chunk_hash)
-        embedding_model_hash = self.hash_func(self.embedding_model.model_name)
-        embedding_model_hash_str = f"{embedding_model_hash}"
-        RELATIONSHIP_PROMPT_FILLED = self.relationship_extract_prompt.format(
-            entities=json.dumps(number_to_entity_name_map),
-            chunk=transformed_chunk,
-            entity_example=self.relationship_entity_example,
-            input_example=self.relationship_input_example,
-            output_example=self.relationship_output_example,
-            language=self.summary_language,
-        )
-
-        # We call the language model with the filled prompt and expect a response in the format of ExtractedEntitiesResponse.
+    async def get_llm_relationship_extraction(self, prompt, chunk_hash):
         try:
-          response = await self.language_model(RELATIONSHIP_PROMPT_FILLED, structuredInput=Relationships)
-        except Exception as e:
-           await self.log_failure("relation", "chunk", chunk_hash, e)
-           print(f"Error extracting relationships: {e}")
-           return 0
+            response = await self.language_model(
+                prompt,
+                structuredInput=Relationships,
+            )
+            return response
+        except Exception as error:
+            await log_failure(
+                        conn=self.conn,
+                        lock=self.lock,
+                        phase="relation",
+                        item_type="chunk",
+                        item_id=chunk_hash,
+                        error=error,
+                    )
+            traceback.print_exc()
+            print(f"Error extracting relationships: {error}")
+            return 0
 
-        async with self.lock:
+    async def validate_llm_relationship_extraction_output(self, response, chunk_hash, 
+                                                          sentence_range, number_to_entity_id_map,
+                                                          embedding_model_hash_str):
             try:
                 new_relationships_added = 0
+                valid_relationships = []
                 for relation in response[0]["relations"]:
                     # We extract key metadata from the LLM response to add to the database.
                     relation_str = json.dumps(relation, indent=2)
@@ -401,104 +359,175 @@ class RelationshipIndexer:
                         len(self.embedding_model.tokenize(description))
                         <= self.max_entity_relation_description_token_size
                     )
-                    
-                    # Duplicate check: We check if the relationship already exists in the database by comparing the source and destination entity IDs.
-                    dupeCheck = await self.conn.execute(
-                    """
-                    SELECT relation_description, keywords, tokens, supporting_lines
-                    FROM relationship
-                    WHERE relation_id = ?
-                    """,
-                    (relation_id_hash,)
+                    validated_relationship = ExtractedRelationship(relation_id=relation_id_hash,
+                                            src_id=true_src_entity_id,
+                                            dst_id = true_dst_entity_id,
+                                            description=description,
+                                            lines=supporting_lines,
+                                            tokens=tokens,
+                                            keywords=keywords,
+                                            embedding_model=embedding_model_hash_str,
+                                            is_summarized=is_summarized)
+                    valid_relationships.append(validated_relationship)
+                return valid_relationships, new_relationships_added
+            except Exception as e:
+                    await log_failure(
+                        conn=self.conn,
+                        lock=self.lock,
+                        phase="relation",
+                        item_type="chunk",
+                        item_id=chunk_hash,
+                        error=e,
                     )
-                    existing_relation = await dupeCheck.fetchone()
-                    await dupeCheck.close()
+                    print(f"Error extracting relationships: {e}")
+                    return None, 0
 
-                    if not existing_relation:
-                        await self.conn.execute(
-                            """
-                            INSERT INTO relationship (
-                                relation_id,
-                                src_entity_id,
-                                dst_entity_id,
-                                relation_description,
-                                embedding_model_id,
-                                keywords,
-                                supporting_lines,
-                                tokens,
-                                is_summarized
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                relation_id_hash,
-                                true_src_entity_id,
-                                true_dst_entity_id,
-                                description,
-                                embedding_model_hash_str,
-                                json.dumps(keywords),
-                                json.dumps({chunk_key: supporting_lines}),
-                                tokens,
-                                is_summarized,
-                            ),
-                        )
-                        new_relationships_added += 1
-                    else:
-                        old_description = existing_relation[0]
-                        old_keywords = json.loads(existing_relation[1])
-                        old_tokens = existing_relation[2]
-                        updated_supporting_lines = json.loads(existing_relation[3])
-                        chunk_lines = {line.lower() for line in updated_supporting_lines.get(chunk_key, [])}
-                        chunk_lines.update(supporting_lines)
-                        updated_supporting_lines[chunk_key] = sorted(chunk_lines, key=lambda line: int(line[1:]))
-                        updated_description = old_description + "<SEP>" + description
-                        updated_keywords = old_keywords + keywords
-                        updated_tokens = old_tokens + tokens
-                        is_summarized = (
-                            len(
-                                self.embedding_model.tokenize(
-                                    updated_description
-                                )
-                            )
-                            <= self.max_entity_relation_description_token_size
-                        )
-                        await self.conn.execute(
-                        """
-                        UPDATE relationship
-                        SET relation_description = ?,
-                            keywords = ?,
-                            supporting_lines = ?,
-                            tokens = ?,
-                            is_summarized = ?,
-                            is_embedded = FALSE
-                        WHERE relation_id = ?
-                        """,
-                        (
-                            updated_description,
-                            json.dumps(updated_keywords),
-                            json.dumps(updated_supporting_lines),
-                            updated_tokens,
-                            is_summarized,
-                            relation_id_hash,
-                        )
-                        )
-                    await self.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO chunk_to_relationship_mapping
-                        (chunk_id, relation_id) VALUES (?, ?)
-                        """,
-                        (chunk_hash, relation_id_hash),
+    async def add_relationship_to_database(self, relation, chunk_hash, new_relationships_added):
+        chunk_key = str(chunk_hash)
+        # Duplicate check: We check if the relationship already exists in the database by comparing the source and destination entity IDs.
+        dupeCheck = await self.conn.execute(
+        """
+        SELECT relation_description, keywords, tokens, supporting_lines
+        FROM relationship
+        WHERE relation_id = ?
+        """,
+        (relation.relation_id,)
+        )
+        existing_relation = await dupeCheck.fetchone()
+        await dupeCheck.close()
+
+        if not existing_relation:
+            await self.conn.execute(
+                """
+                INSERT INTO relationship (
+                    relation_id,
+                    src_entity_id,
+                    dst_entity_id,
+                    relation_description,
+                    embedding_model_id,
+                    keywords,
+                    supporting_lines,
+                    tokens,
+                    is_summarized
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    relation.relation_id,
+                    relation.src_id,
+                    relation.dst_id,
+                    relation.desc,
+                    relation.embedding_model,
+                    json.dumps(relation.keywords),
+                    json.dumps({chunk_key: relation.lines}),
+                    relation.tokens,
+                    relation.is_summarized,
+                ),
+            )
+            new_relationships_added += 1
+        else:
+            old_description = existing_relation[0]
+            old_keywords = json.loads(existing_relation[1])
+            old_tokens = existing_relation[2]
+            updated_supporting_lines = json.loads(existing_relation[3])
+            chunk_lines = {line.lower() for line in updated_supporting_lines.get(chunk_key, [])}
+            chunk_lines.update(relation.lines)
+            updated_supporting_lines[chunk_key] = sorted(chunk_lines, key=lambda line: int(line[1:]))
+            updated_description = old_description + "<SEP>" + relation.desc
+            updated_keywords = "None" if relation.keywords == "None" else old_keywords + relation.keywords
+            updated_tokens = old_tokens + relation.tokens
+            is_summarized = (
+                len(
+                    self.embedding_model.tokenize(
+                        updated_description
                     )
+                )
+                <= self.max_entity_relation_description_token_size
+            )
+            await self.conn.execute(
+            """
+            UPDATE relationship
+            SET relation_description = ?,
+                keywords = ?,
+                supporting_lines = ?,
+                tokens = ?,
+                is_summarized = ?,
+                is_embedded = FALSE
+            WHERE relation_id = ?
+            """,
+            (
+                updated_description,
+                json.dumps(updated_keywords),
+                json.dumps(updated_supporting_lines),
+                updated_tokens,
+                is_summarized,
+                relation.relation_id,
+            )
+            )
+        await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO chunk_to_relationship_mapping
+            (chunk_id, relation_id) VALUES (?, ?)
+            """,
+            (chunk_hash, relation.relation_id),
+        )
+        return new_relationships_added
+
+
+
+    async def extract_relation(self, chunk, cooldown=30):
+        if not self.conn:
+            raise RuntimeError("Database not opened")
+        
+        # We fill the relationship recognition prompt with the entity mapping and the chunk of text we want to analyze.
+        chunk_hash = self.hash_func(chunk)
+        entity_ids = await self.get_entities_connected_to_chunk(chunk_hash)
+        number_to_entity_id_map, number_to_entity_name_map = await self.prepare_local_entity_mapping_for_chunk(entity_ids)
+        transformed_chunk, sentence_range = await self.get_sentence_highlighted_version_of_chunk(chunk_hash)
+        embedding_model_hash = self.hash_func(self.embedding_model.model_name)
+        embedding_model_hash_str = f"{embedding_model_hash}"
+        RELATIONSHIP_PROMPT_FILLED = self.relationship_extract_prompt.format(
+            entities=json.dumps(number_to_entity_name_map),
+            chunk=transformed_chunk,
+            entity_example=self.relationship_entity_example,
+            input_example=self.relationship_input_example,
+            output_example=self.relationship_output_example,
+            language=self.summary_language,
+        )
+
+        # We call the language model with the filled prompt and expect a response in the format of Relationships response.
+        response = await self.get_llm_relationship_extraction(RELATIONSHIP_PROMPT_FILLED, chunk_hash)
+        if response == 0:
+            return 0
+
+        # Validate and prepare all returned relationships
+        valid_relationships, new_relationships_added = await self.validate_llm_relationship_extraction_output(response=response,
+                                                                                                          chunk_hash=chunk_hash,
+                                                                                                          sentence_range=sentence_range,
+                                                                                                          number_to_entity_id_map=number_to_entity_id_map,
+                                                                                                          embedding_model_hash_str=embedding_model_hash_str)
+        if valid_relationships is None:
+            return 0   
+
+
+        async with self.lock:
+            try:
+                new_relationships_added = 0
+                for relation in valid_relationships:
+                  new_relationships_added = await self.add_relationship_to_database(relation, chunk_hash, new_relationships_added)
+               
                 await self.conn.execute("UPDATE chunk SET are_relations_extracted = 1 WHERE chunk_id = ?", (chunk_hash,))
-                await self.save_input_and_output_tokens_for_llm(response[1])
+                await save_input_and_output_tokens_for_llm(self.conn, response[1], "relation")
                 await self.conn.commit()
                 return new_relationships_added
             except Exception as e:
                 await self.conn.rollback()
-                await self.log_failure(
-                    "relation",
-                    "chunk",
-                    chunk_hash,
-                    e,
+                await log_failure(
+                    conn=self.conn,
+                    lock=self.lock,
+                    phase="relation",
+                    item_type="chunk",
+                    item_id=chunk_hash,
+                    error=e,
                     lock_held=True,
                 )
                 traceback.print_exc()
@@ -557,11 +586,13 @@ class RelationshipIndexer:
             )
             for chunk, result in zip(batch, results):
                 if isinstance(result, Exception):
-                    await self.log_failure(
-                        "relation",
-                        "chunk",
-                        self.hash_func(chunk[0]),
-                        result,
+                    await log_failure(
+                        conn=self.conn,
+                        lock=self.lock,
+                        phase="relation",
+                        item_type="chunk",
+                        item_id=self.hash_func(chunk[0]),
+                        error=result,
                     )
             # Each successful result is the number of NEW relationships
             # inserted by extract_relation().
@@ -679,15 +710,17 @@ class RelationshipIndexer:
                         """,
                         (new_description, relationship["relation_id"]),
                     )
-                    await self.save_input_and_output_tokens_for_llm(response[1])
+                    await save_input_and_output_tokens_for_llm(self.conn, response[1], "relation")
                     await self.conn.commit()
                 return None
             except Exception as error:
-                await self.log_failure(
-                    "desc",
-                    "relation",
-                    relationship.get("relation_id", "unknown"),
-                    error,
+                await log_failure(
+                    conn=self.conn,
+                    lock=self.lock,
+                    phase="desc",
+                    item_type="relation",
+                    item_id=relationship.get("relation_id", "unknown"),
+                    error=error,
                 )
                 if verbose:
                     print(
@@ -768,11 +801,13 @@ class RelationshipIndexer:
                 )
                 return None
             except Exception as error:
-                await self.log_failure(
-                    "relation",
-                    "relation",
-                    relationship.get("relation_id", "unknown"),
-                    error,
+                await log_failure(
+                    conn=self.conn,
+                    lock=self.lock,
+                    phase="relation",
+                    item_type="relation",
+                    item_id=relationship.get("relation_id", "unknown"),
+                    error=error,
                 )
                 if verbose:
                     print(f"Embedding failed, retrying next batch: {error}")
@@ -1097,7 +1132,7 @@ class RelationshipIndexer:
                         )
 
                     for llm_tokens in llm_token_totals:
-                        await self.save_input_and_output_tokens_for_llm(llm_tokens)
+                        await save_input_and_output_tokens_for_llm(self.conn, llm_tokens, "relation")
                     await self.conn.execute(
                         """
                         UPDATE chunk
@@ -1282,11 +1317,13 @@ class RelationshipIndexer:
                 )
                 for chunk, result in zip(batch, results):
                     if isinstance(result, Exception):
-                        await self.log_failure(
-                            "relation",
-                            "chunk",
-                            self.hash_func(chunk[0]),
-                            result,
+                        await log_failure(
+                            conn=self.conn,
+                            lock=self.lock,
+                            phase="relation",
+                            item_type="chunk",
+                            item_id=self.hash_func(chunk[0]),
+                            error=result,
                         )
                 for result in results:
                     if not isinstance(result, Exception):
