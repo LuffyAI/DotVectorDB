@@ -220,14 +220,26 @@ class UnstructuredGraphConstructor(DotVectorDB):
                 try:
                     if extracted_text:
                         total_chunks = []
-                        for document, value in results.items():
+                        for document, (value, boundaries) in results.items():
                             print(f" Processing document: {document}")
                             document_chunks = self.chunking_func.chunk(value)
+                            self.chunking_func.add_boundaries_to_chunks(value, document_chunks, boundaries)
                             source_id = await self.add_metadata_content(table="source", name=document)
+                            extension = Path(document).suffix.lower().lstrip(".") or "unknown"
                             async with self.lock:
                                 await self.conn.execute(
-                                    "UPDATE source SET num_of_chunks_found = ?, is_chunk_number_known = TRUE WHERE id = ?",
-                                    (len(document_chunks), source_id),
+                                    """
+                                    UPDATE source
+                                    SET num_of_chunks_found = ?,
+                                        is_chunk_number_known = TRUE,
+                                        description = json_set(
+                                            COALESCE(description, '{}'),
+                                            '$.extension',
+                                            ?
+                                        )
+                                    WHERE id = ?
+                                    """,
+                                    (len(document_chunks), extension, source_id),
                                 )
                                 await self.conn.commit()
                             print(f"  Number of chunks created for {document}: {len(document_chunks)}")
@@ -248,6 +260,8 @@ class UnstructuredGraphConstructor(DotVectorDB):
                                     model_name=self.embedding_model.model_name,
                                     tokens=chunk["tokens"],
                                     numbered_line_dict=chunk["numbered_lines"],
+                                    extra=chunk["extra"],
+                                    numbered_line_extra=chunk["numbered_line_extra"],
                                 )
                             total_chunks.extend(document_chunks)
                         if self.verbose:

@@ -16,7 +16,6 @@ import traceback
 import tiktoken
 import numpy as np
 import subprocess
-from itertools import islice
 BASE_DIR = Path(__file__).resolve().parent
 class DotVectorDB:
     def __init__(self, path: str, 
@@ -1061,7 +1060,9 @@ class DotVectorDB:
         source_name,
         model_name,
         tokens,
-        numbered_line_dict
+        numbered_line_dict,
+        extra=None,
+        numbered_line_extra=None,
     ) -> None:
         self._require_open_connection()
         if tokens is None:
@@ -1072,8 +1073,10 @@ class DotVectorDB:
             raise ValueError("Chunk tokens cannot be negative.")
 
         content_hash = self.hashing_func.content_hash(content)
+        numbered_line_extra = numbered_line_extra if numbered_line_extra is not None else {}
         sentence_rows = [
-            (content_hash, sentence_number, sentence_text)
+            (content_hash, sentence_number, sentence_text,
+             json.dumps(numbered_line_extra.get(sentence_number, {"boundaries": {}})))
             for sentence_number, sentence_text in numbered_line_dict.items()
         ]
         source_hash = f"""{self.hashing_func.content_hash(source_name)}"""
@@ -1089,11 +1092,13 @@ class DotVectorDB:
                         source_id,
                         content,
                         embedding_model_id,
-                        tokens
+                        tokens,
+                        extra
                     )
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(chunk_id) DO UPDATE SET
-                        tokens = excluded.tokens
+                        tokens = excluded.tokens,
+                        extra = json_patch(chunk.extra, excluded.extra)
                     """,
                     (
                         content_hash,
@@ -1101,16 +1106,18 @@ class DotVectorDB:
                         content,
                         model_hash,
                         tokens,
+                        json.dumps(extra if extra is not None else {}),
                     )
                 )
                 await self.conn.executemany(
                     """
                     INSERT INTO chunk_to_sentence_mapping (
-                        chunk_id, sentence_number, sentence_text
+                        chunk_id, sentence_number, sentence_text, extra
                     )
-                    VALUES (?, ?, ?)
+                    VALUES (?, ?, ?, ?)
                     ON CONFLICT(chunk_id, sentence_number) DO UPDATE SET
-                        sentence_text = excluded.sentence_text
+                        sentence_text = excluded.sentence_text,
+                        extra = json_patch(chunk_to_sentence_mapping.extra, excluded.extra)
                     """,
                     sentence_rows,
                 )
@@ -1120,63 +1127,6 @@ class DotVectorDB:
                 traceback.print_exc()
                 raise RuntimeError(f"Error while adding a chunk: {e}") from e
 
-    async def add_chunk_batch(self, chunks, source_name, model_name, batch_size=10_000) -> None:
-        """Insert chunker output and numbered lines in transactions of up to batch_size chunks."""
-        self._require_open_connection()
-        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
-            raise ValueError("batch_size must be a positive integer")
-        source_hash = str(self.hashing_func.content_hash(source_name))
-        model_hash = str(self.hashing_func.content_hash(model_name))
-        remaining = iter(chunks)
-        while batch := list(islice(remaining, batch_size)):
-            chunk_rows = []
-            sentence_rows = []
-            for chunk in batch:
-                content = chunk["content"]
-                tokens = chunk["tokens"]
-                if tokens is None:
-                    tokens = len(self.chunking_func.tokenize(content))
-                if isinstance(tokens, bool) or not isinstance(tokens, int):
-                    raise TypeError("Chunk tokens must be an integer.")
-                if tokens < 0:
-                    raise ValueError("Chunk tokens cannot be negative.")
-                content_hash = self.hashing_func.content_hash(content)
-                chunk_rows.append((content_hash, source_hash, content, model_hash, tokens))
-                sentence_rows.extend(
-                    (content_hash, number, text)
-                    for number, text in chunk["numbered_lines"].items()
-                )
-            async with self.lock:
-                try:
-                    await self.conn.execute(
-                        "INSERT OR IGNORE INTO source(id, name) VALUES (?, ?)",
-                        (source_hash, source_name),
-                    )
-                    await self.conn.execute(
-                        "INSERT OR IGNORE INTO embedding_model(id, name) VALUES (?, ?)",
-                        (model_hash, model_name),
-                    )
-                    await self.conn.executemany(
-                        """
-                        INSERT INTO chunk(chunk_id, source_id, content, embedding_model_id, tokens)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(chunk_id) DO UPDATE SET tokens = excluded.tokens
-                        """,
-                        chunk_rows,
-                    )
-                    await self.conn.executemany(
-                        """
-                        INSERT INTO chunk_to_sentence_mapping(chunk_id, sentence_number, sentence_text)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(chunk_id, sentence_number) DO UPDATE SET
-                            sentence_text = excluded.sentence_text
-                        """,
-                        sentence_rows,
-                    )
-                    await self.conn.commit()
-                except BaseException:
-                    await self.conn.rollback()
-                    raise
     #####################################################################
     # Function For a Full Construction (Corpus-> Chunks -> Full Graph)  # 
     #####################################################################

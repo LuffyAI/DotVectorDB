@@ -45,6 +45,35 @@ CREATE TABLE IF NOT EXISTS relationship (
 );
 
 /*********************************
+----> Relationship Types <----
+Purpose: This table stores the different types of relationships that can exist in the database. Each relationship type has a unique name and a description. The num_relationships column keeps track of how many relationships of each type exist in the database.
+*********************************/
+CREATE TABLE IF NOT EXISTS relationship_types (
+    relation_type TEXT NOT NULL,
+    type_description TEXT NOT NULL,
+    num_relations INTEGER DEFAULT 0,
+    PRIMARY KEY (relation_type)
+);
+
+/*********************************
+----> Relationship to relationship type mapping <----
+Purpose: This file contains the entity schema for mapping relationships to their associated relationship types in the database. In DotRAG, a relationship can have more than one type:
+- relation_id: This is the primary key for the relationship_to_relationship_type_mapping table. It is a foreign key that references the relationship_id in the relationship table.
+- relation_type: This is a foreign key that references the relationship_type in the relation_types table
+*********************************/
+CREATE TABLE IF NOT EXISTS relationship_to_relationship_type_mapping (
+    relation_id INTEGER NOT NULL,
+    relation_type TEXT NOT NULL,
+    PRIMARY KEY (relation_id, relation_type),
+    FOREIGN KEY (relation_id)
+        REFERENCES relationship(relation_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (relation_type)
+        REFERENCES relationship_types(relation_type)
+        ON DELETE CASCADE
+);
+
+/*********************************
 ----> New and Updated Relationships <----
 Purpose: Tracks relationships that are new or have been updated.
  - relation_id: This is the ID of the relationship.

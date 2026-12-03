@@ -57,8 +57,8 @@ CREATE TABLE IF NOT EXISTS entity_types (
 /*********************************
 ----> Entity to entity type mapping <----
 Purpose: This file contains the entity schema for mapping entities to their associated entity types in the database. In DotRAG, an entity can have more than one type:
-0 entity_id: This is the primary key for the entity_to_entity_type_mapping table. It is a foreign key that references the entity_id in the entity table.
-1 entity_type: This is a foreign key that references the entity_type in the entity_types table
+- entity_id: This is the primary key for the entity_to_entity_type_mapping table. It is a foreign key that references the entity_id in the entity table.
+- entity_type: This is a foreign key that references the entity_type in the entity_types table
 *********************************/
 CREATE TABLE IF NOT EXISTS entity_to_entity_type_mapping (
     entity_id INTEGER NOT NULL,
@@ -133,9 +133,6 @@ CREATE TABLE IF NOT EXISTS entity_to_entity_weights (
         REFERENCES entity(entity_id)
         ON DELETE CASCADE
 );
-
-
-
 
 /*********************************
  ENTITY INDEXES
